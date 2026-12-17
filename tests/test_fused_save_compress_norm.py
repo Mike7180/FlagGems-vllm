@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Accuracy tests for fused_save_compress_norm.
+
+Cross-validate FlagGems against both the pure-PyTorch reference and the
+vendor-native vLLM implementation (when available), so the benchmark's
+vendor-native baseline and FlagGems results are checked against the same
+independent reference.
+"""
+
 import pytest
 import torch
 
@@ -27,7 +35,24 @@ from baseline.fused_save_compress_norm import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 
+from . import conftest as cfg
+
 DEVICE = flaggems_vllm.device
+VENDOR = flaggems_vllm.vendor_name
+
+VLLM_NATIVE = native()
+HAS_VLLM = VLLM_NATIVE is not None
+VLLM_UNAVAILABLE_REASON = (
+    baseline_module.NATIVE_UNAVAILABLE_REASON or "vendor-native baseline unavailable"
+)
+
+if cfg.QUICK_MODE:
+    TEST_SHAPE_TRIPLES = [SHAPE_TRIPLES[0], SHAPE_TRIPLES[2], SHAPE_TRIPLES[4]]
+    TEST_SHAPE_IDS = [SHAPE_IDS[0], SHAPE_IDS[2], SHAPE_IDS[4]]
+else:
+    TEST_SHAPE_TRIPLES = SHAPE_TRIPLES
+    TEST_SHAPE_IDS = SHAPE_IDS
+
 GRAPH_TYPE = getattr(
     torch_device_fn,
     {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}.get(DEVICE),
@@ -40,25 +65,11 @@ GRAPH_SUPPORTED = (
     and hasattr(torch_device_fn, "graph")
 )
 
-ASCEND_BASELINE = native() if flaggems_vllm.vendor_name == "ascend" else None
-ASCEND_BASELINE_UNAVAILABLE = (
-    flaggems_vllm.vendor_name == "ascend" and ASCEND_BASELINE is None
-)
-ASCEND_BASELINE_SKIP_REASON = "Ascend composite baseline unavailable" + (
-    f": {baseline_module.NATIVE_UNAVAILABLE_REASON}"
-    if baseline_module.NATIVE_UNAVAILABLE_REASON
-    else ""
-)
-
 pytestmark = [
     pytest.mark.fused_save_compress_norm,
     pytest.mark.skipif(
         torch_device_fn.device_count() < 1,
         reason="fused_save_compress_norm requires an accelerator",
-    ),
-    pytest.mark.skipif(
-        ASCEND_BASELINE_UNAVAILABLE,
-        reason=ASCEND_BASELINE_SKIP_REASON,
     ),
 ]
 
@@ -93,45 +104,140 @@ def _make_case(
     return args
 
 
-def _run_and_compare(args):
-    kv_before = args[0].clone()
-    expected_state, expected_latent = torch_reference(*args)
-    flaggems_vllm.fused_save_compress_norm(*args)
-    _assert_results(args, expected_state, expected_latent, kv_before)
+def _clone_args(args):
+    return tuple(
+        value.clone() if isinstance(value, torch.Tensor) else value for value in args
+    )
 
 
-def _assert_results(args, expected_state, expected_latent, kv_before):
-    kv_score, _, state, _, _, _, _, _, _, latent = args
-    assert torch.equal(kv_score, kv_before)
-    if state is not None:
+def _run_gems(args):
+    out = _clone_args(args)
+    out[-1].fill_(float("nan"))
+    flaggems_vllm.fused_save_compress_norm(*out)
+    return out
+
+
+def _run_vllm_native(args):
+    out = _clone_args(args)
+    out[-1].fill_(float("nan"))
+    VLLM_NATIVE(*out)
+    return out
+
+
+def _run_torch_reference(args):
+    # use_ascend=False keeps this reference independent of the vendor-native
+    # composite implementation even on Ascend.
+    return torch_reference(*args, use_ascend=False)
+
+
+def _assert_results(args, out, expected_state, expected_latent):
+    kv_score = args[0]
+    assert torch.equal(out[0], kv_score)
+    state = out[2]
+    if state is None or expected_state is None:
+        assert state is None and expected_state is None
+    else:
         assert torch.equal(state, expected_state)
+    latent = out[-1]
     assert torch.equal(latent.isnan(), expected_latent.isnan())
     valid = ~expected_latent.isnan()
-    torch.testing.assert_close(
-        latent[valid].float(),
-        expected_latent[valid].float(),
-        rtol=0.004,
-        atol=1e-6,
-    )
+    if valid.any():
+        # The latent output is bfloat16 while the pure-PyTorch reference keeps
+        # fp32; allow one bf16 rounding step when comparing them.
+        rtol = 0.016 if latent.dtype == torch.bfloat16 else 0.004
+        torch.testing.assert_close(
+            latent[valid].float(),
+            expected_latent[valid].float(),
+            rtol=rtol,
+            atol=1e-6,
+        )
+
+
+def _assert_outputs_match(args, left, right):
+    assert torch.equal(left[0], args[0])
+    assert torch.equal(right[0], args[0])
+    _assert_results(args, left, right[2], right[-1])
+
+
+def _run_and_compare_torch(args):
+    gems_out = _run_gems(args)
+    expected_state, expected_latent = _run_torch_reference(args)
+    _assert_results(args, gems_out, expected_state, expected_latent)
+
+
+def _run_and_compare_vllm(args):
+    gems_out = _run_gems(args)
+    vllm_out = _run_vllm_native(args)
+    _assert_outputs_match(args, gems_out, vllm_out)
+
+
+def _run_and_compare_vllm_torch(args):
+    vllm_out = _run_vllm_native(args)
+    expected_state, expected_latent = _run_torch_reference(args)
+    _assert_results(args, vllm_out, expected_state, expected_latent)
 
 
 @pytest.mark.fused_save_compress_norm
 @pytest.mark.parametrize("compress_ratio", [1, 2])
-@pytest.mark.parametrize("use_graph", [False, True])
 @pytest.mark.parametrize(
     "num_tokens,num_reqs,block_nums",
-    SHAPE_TRIPLES,
-    ids=SHAPE_IDS,
+    TEST_SHAPE_TRIPLES,
+    ids=TEST_SHAPE_IDS,
 )
 @torch.inference_mode()
-def test_matches_pytorch_reference(
+def test_matches_torch_reference(compress_ratio, num_tokens, num_reqs, block_nums):
+    args = _make_case(compress_ratio, num_tokens, num_reqs, block_nums)
+    _run_and_compare_torch(args)
+
+
+@pytest.mark.fused_save_compress_norm
+@pytest.mark.skipif(not HAS_VLLM, reason=VLLM_UNAVAILABLE_REASON)
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+@pytest.mark.parametrize(
+    "num_tokens,num_reqs,block_nums",
+    TEST_SHAPE_TRIPLES,
+    ids=TEST_SHAPE_IDS,
+)
+@torch.inference_mode()
+def test_matches_vllm_native(compress_ratio, num_tokens, num_reqs, block_nums):
+    args = _make_case(compress_ratio, num_tokens, num_reqs, block_nums)
+    _run_and_compare_vllm(args)
+
+
+@pytest.mark.fused_save_compress_norm
+@pytest.mark.skipif(not HAS_VLLM, reason=VLLM_UNAVAILABLE_REASON)
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+@pytest.mark.parametrize(
+    "num_tokens,num_reqs,block_nums",
+    TEST_SHAPE_TRIPLES,
+    ids=TEST_SHAPE_IDS,
+)
+@torch.inference_mode()
+def test_vllm_native_matches_torch_reference(
     compress_ratio,
-    use_graph,
     num_tokens,
     num_reqs,
     block_nums,
 ):
-    if use_graph and not GRAPH_SUPPORTED:
+    args = _make_case(compress_ratio, num_tokens, num_reqs, block_nums)
+    _run_and_compare_vllm_torch(args)
+
+
+@pytest.mark.fused_save_compress_norm
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+@pytest.mark.parametrize(
+    "num_tokens,num_reqs,block_nums",
+    TEST_SHAPE_TRIPLES,
+    ids=TEST_SHAPE_IDS,
+)
+@torch.inference_mode()
+def test_graph_matches_torch_reference(
+    compress_ratio,
+    num_tokens,
+    num_reqs,
+    block_nums,
+):
+    if not GRAPH_SUPPORTED:
         pytest.skip(f"{DEVICE} graph capture API is unavailable")
 
     args = _make_case(compress_ratio, num_tokens, num_reqs, block_nums)
@@ -141,17 +247,14 @@ def test_matches_pytorch_reference(
         flaggems_vllm.fused_save_compress_norm(*args)
 
     run()
-
-    graph = None
-    if use_graph:
-        stream = torch_device_fn.Stream()
-        stream.wait_stream(torch_device_fn.current_stream())
-        with torch_device_fn.stream(stream):
-            run()
-        torch_device_fn.current_stream().wait_stream(stream)
-        graph = GRAPH_TYPE()
-        with torch_device_fn.graph(graph):
-            run()
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        run()
+    torch_device_fn.current_stream().wait_stream(stream)
+    graph = GRAPH_TYPE()
+    with torch_device_fn.graph(graph):
+        run()
 
     for _ in range(3):
         kv_score.normal_()
@@ -159,12 +262,11 @@ def test_matches_pytorch_reference(
             state.normal_()
         latent.fill_(float("nan"))
         kv_before = kv_score.clone()
-        expected_state, expected_latent = torch_reference(*args)
-        if graph is None:
-            run()
-        else:
-            graph.replay()
-        _assert_results(args, expected_state, expected_latent, kv_before)
+        expected_state, expected_latent = _run_torch_reference(args)
+        graph.replay()
+        out = list(args)
+        assert torch.equal(out[0], kv_before)
+        _assert_results(args, tuple(out), expected_state, expected_latent)
 
 
 @pytest.mark.fused_save_compress_norm
@@ -177,13 +279,14 @@ def test_ratio1_non_multiple_of_launch_tile():
         num_reqs=512,
         block_nums=1024,
     )
-    _run_and_compare(args)
+    _run_and_compare_torch(args)
 
 
+@pytest.mark.fused_save_compress_norm
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 @torch.inference_mode()
 def test_invalid_slots_match_reference(compress_ratio):
-    use_ascend_reference = DEVICE == "npu" and compress_ratio == 2
+    use_ascend_reference = DEVICE == "npu" and compress_ratio == 2 and HAS_VLLM
     args = _make_case(
         compress_ratio,
         64,
@@ -208,15 +311,15 @@ def test_invalid_slots_match_reference(compress_ratio):
         )
         invalid[starts] = False
         slot_mapping[invalid] = -1
-        kv_before = args[0].clone()
         expected_state, _ = torch_reference(*args, use_ascend=False)
         _, expected_latent = torch_reference(*args)
-        flaggems_vllm.fused_save_compress_norm(*args)
-        _assert_results(args, expected_state, expected_latent, kv_before)
+        gems_out = _run_gems(args)
+        _assert_results(args, gems_out, expected_state, expected_latent)
     else:
-        _run_and_compare(args)
+        _run_and_compare_torch(args)
 
 
+@pytest.mark.fused_save_compress_norm
 @pytest.mark.parametrize(
     "lengths,start_positions",
     [
@@ -278,9 +381,10 @@ def test_ratio2_fused_state_store_ring_edges(lengths, start_positions):
         torch.empty(actual_tokens, 512, dtype=torch.bfloat16, device=DEVICE),
     )
     args[-1].fill_(float("nan"))
-    _run_and_compare(args)
+    _run_and_compare_torch(args)
 
 
+@pytest.mark.fused_save_compress_norm
 @torch.inference_mode()
 def test_ratio2_single_request_uses_real_query_end():
     """Graph padding must not extend the single request's ring state range."""
@@ -309,9 +413,10 @@ def test_ratio2_single_request_uses_real_query_end():
         torch.empty(num_tokens, 512, dtype=torch.bfloat16, device=DEVICE),
     )
     args[-1].fill_(float("nan"))
-    _run_and_compare(args)
+    _run_and_compare_torch(args)
 
 
+@pytest.mark.fused_save_compress_norm
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 @torch.inference_mode()
 def test_empty_mapping_is_noop(compress_ratio):
@@ -355,6 +460,7 @@ def test_empty_mapping_is_noop(compress_ratio):
         assert torch.equal(state, state_before)
 
 
+@pytest.mark.fused_save_compress_norm
 @torch.inference_mode()
 def test_rejects_unsupported_compress_ratio():
     with pytest.raises(AssertionError):
@@ -372,6 +478,7 @@ def test_rejects_unsupported_compress_ratio():
         )
 
 
+@pytest.mark.fused_save_compress_norm
 @torch.inference_mode()
 def test_baseline_input_contract():
     args, _ = build_inputs(

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Benchmark fused_save_compress_norm against the vendor-native baseline."""
+
 import pytest
 import torch
 
@@ -28,28 +30,30 @@ from baseline.fused_save_compress_norm import (
 
 from . import base
 
-VLLM_REF = native()
-
 pytestmark = [
     pytest.mark.fused_save_compress_norm,
     pytest.mark.skipif(
-        VLLM_REF is None,
-        reason=(
-            "native baseline unavailable" f": {NATIVE_UNAVAILABLE_REASON}"
-            if NATIVE_UNAVAILABLE_REASON
-            else ""
-        ),
+        not flaggems_vllm.runtime.torch_device_fn.is_available(),
+        reason="accelerator device required",
     ),
 ]
 
 
 class FusedSaveCompressNormBenchmark(base.Benchmark):
-    op_name = OP_NAME
+    DEFAULT_SHAPE_DESC = "num_tokens, num_reqs, block_nums, compress_ratio"
 
-    def __init__(self):
-        super().__init__(OP_NAME, VLLM_REF, DTYPES, is_inplace=IS_INPLACE)
+    def __init__(self, torch_op):
+        super().__init__(OP_NAME, torch_op, DTYPES, is_inplace=IS_INPLACE)
         self.set_gems(flaggems_vllm.fused_save_compress_norm)
-        self.shape_desc = "num_tokens, num_reqs, block_nums, compress_ratio"
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in ("latency_base", "speedup")
+            ]
 
     def get_latency(self, op, *args, **kwargs):
         # The operator is in-place. Give each implementation an independent
@@ -62,6 +66,7 @@ class FusedSaveCompressNormBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for num_tokens, num_reqs, block_nums, compress_ratio in self.shapes:
+            torch.manual_seed(42)
             binding = {
                 "num_tokens": int(num_tokens),
                 "num_reqs": int(num_reqs),
@@ -81,4 +86,11 @@ class FusedSaveCompressNormBenchmark(base.Benchmark):
 
 @pytest.mark.fused_save_compress_norm
 def test_fused_save_compress_norm():
-    FusedSaveCompressNormBenchmark().run()
+    torch_op = native()
+    if torch_op is None:
+        print(
+            "WARNING: vendor-native baseline unavailable for "
+            f"{OP_NAME}: {NATIVE_UNAVAILABLE_REASON}; "
+            "benchmarking FlagGems latency only"
+        )
+    FusedSaveCompressNormBenchmark(torch_op).run()
